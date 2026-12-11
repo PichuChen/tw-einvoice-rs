@@ -495,11 +495,7 @@ fn assert_failure_boundary(point: FailurePoint, mode: ZipMode) {
     }
 
     let calls = recording.0.borrow();
-    let expected_calls = if point == FailurePoint::Upload {
-        1
-    } else {
-        2
-    };
+    let expected_calls = if point == FailurePoint::Upload { 1 } else { 2 };
     assert_eq!(calls.len(), expected_calls, "no implicit retries");
     let Call::Upload { filename, bytes } = &calls[0] else {
         panic!("expected upload to be attempted first");
