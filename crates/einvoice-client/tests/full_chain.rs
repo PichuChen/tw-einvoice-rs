@@ -1,7 +1,12 @@
 //! Public, offline interoperability coverage. All invoice data and the ephemeral
 //! RSA/PFX identity are synthetic; only the upload/notification adapters are mocked.
 
-use std::{cell::RefCell, convert::Infallible, io::Read, rc::Rc};
+use std::{
+    cell::RefCell,
+    convert::Infallible,
+    io::{self, Read},
+    rc::Rc,
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use openssl::{
@@ -33,7 +38,8 @@ use tw_einvoice_transport::{
         GatewayCredentials, GatewayEncodeError, GatewayNotifier, GatewayProcessStatus, ServiceType,
         UploadNotification, ZipMode,
     },
-    native::{GatewayVersionProfile, NativeSubmitter},
+    native::{GatewayVersionProfile, NativeSubmitError, NativeSubmitter},
+    packed::PackArtifactSubmitError,
     sftp::ObjectUploader,
 };
 use zip::{CompressionMethod, ZipArchive};
@@ -407,4 +413,122 @@ fn f0401_rsa_pfx_plain_sendfile_pfs001_full_chain() {
 #[test]
 fn f0401_rsa_pfx_zip_sendfile_pfs001_full_chain() {
     assert_full_chain(ZipMode::Zip);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailurePoint {
+    Upload,
+    Notify,
+}
+
+#[derive(Debug, Clone)]
+struct FailingTransport {
+    point: FailurePoint,
+    recorded: InMemoryTransport,
+}
+
+impl ObjectUploader for FailingTransport {
+    type Error = io::Error;
+
+    fn upload(&self, remote_filename: &str, bytes: &[u8]) -> Result<(), Self::Error> {
+        self.recorded.upload(remote_filename, bytes).unwrap();
+        if self.point == FailurePoint::Upload {
+            return Err(io::Error::from(io::ErrorKind::ConnectionReset));
+        }
+        Ok(())
+    }
+}
+
+impl GatewayNotifier for FailingTransport {
+    type Error = io::Error;
+
+    fn notify(
+        &self,
+        notification: &UploadNotification,
+    ) -> Result<GatewayProcessStatus, Self::Error> {
+        let status = self
+            .recorded
+            .notify(notification)
+            .map_err(io::Error::other)?;
+        if self.point == FailurePoint::Notify {
+            // Model loss of the response after the request has been sent.
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        Ok(status)
+    }
+}
+
+fn assert_failure_boundary(point: FailurePoint, mode: ZipMode) {
+    let plan = synthetic_plan(mode);
+    let expected_envelope = plan.envelope.to_turnkey_xml().unwrap();
+    let prepared = prepare_submission(plan, &synthetic_rsa_pfx_signer()).unwrap();
+    let recording = InMemoryTransport::default();
+    let transport = FailingTransport {
+        point,
+        recorded: recording.clone(),
+    };
+    let submitter = NativeSubmitter::new(transport.clone(), transport);
+
+    let error = prepared.submit(&submitter).unwrap_err();
+    match (point, error) {
+        (
+            FailurePoint::Upload,
+            PackArtifactSubmitError::Native(NativeSubmitError::Upload {
+                remote_filename,
+                source,
+            }),
+        ) => {
+            assert_eq!(remote_filename, COMMON_NAME);
+            assert_eq!(source.kind(), io::ErrorKind::ConnectionReset);
+        }
+        (
+            FailurePoint::Notify,
+            PackArtifactSubmitError::Native(NativeSubmitError::Notify {
+                remote_filename,
+                source,
+            }),
+        ) => {
+            assert_eq!(remote_filename, COMMON_NAME);
+            assert_eq!(source.kind(), io::ErrorKind::TimedOut);
+        }
+        (_, error) => panic!("unexpected failure boundary: {error:?}"),
+    }
+
+    let calls = recording.0.borrow();
+    let expected_calls = if point == FailurePoint::Upload {
+        1
+    } else {
+        2
+    };
+    assert_eq!(calls.len(), expected_calls, "no implicit retries");
+    let Call::Upload { filename, bytes } = &calls[0] else {
+        panic!("expected upload to be attempted first");
+    };
+    assert_eq!(filename, COMMON_NAME);
+    let signed = uploaded_signed_bytes(bytes, mode, &prepared.filename().render());
+    assert_eq!(signed, prepared.artifact().as_upload_bytes());
+    assert_eq!(
+        verify_cms(&decode_turnkey_armor(&signed)).unwrap(),
+        expected_envelope
+    );
+    if point == FailurePoint::Notify {
+        let Call::Notify { metadata, json } = &calls[1] else {
+            panic!("expected notification after upload");
+        };
+        assert_pfs001(metadata, json, mode, signed.len());
+    }
+}
+
+#[test]
+fn f0401_upload_failure_never_notifies_or_retries() {
+    for mode in [ZipMode::Plain, ZipMode::Zip] {
+        assert_failure_boundary(FailurePoint::Upload, mode);
+    }
+}
+
+#[test]
+fn f0401_pfs001_response_timeout_retains_correlation_without_retry() {
+    for mode in [ZipMode::Plain, ZipMode::Zip] {
+        assert_failure_boundary(FailurePoint::Notify, mode);
+    }
 }
